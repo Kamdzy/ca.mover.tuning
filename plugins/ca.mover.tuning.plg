@@ -677,10 +677,12 @@ if [[ ! -f "$config_file" ]]; then
   echo 'version="&version;"' >> "$config_file"
 else  
   echo "Updating config file"
+  # a file without a final newline would glue a key appended below onto its last key
+  [ -n "$(tail -c 1 "$config_file")" ] &amp;&amp; echo >> "$config_file"
   if [ &upgrade; = "major" ]; then
     echo "- Major upgrade, forcing test mode"
-    if grep -q "testmode" "$config_file"; then
-      sed -i "s/testmode=.*$/testmode=\"yes\"/" "$config_file"
+    if grep -q '^testmode=' "$config_file"; then
+      sed -i "s/^testmode=.*$/testmode=\"yes\"/" "$config_file"
     else
       echo 'testmode="yes"' >> "$config_file"
     fi
@@ -688,23 +690,28 @@ else
     echo "- Minor upgrade, not forcing test mode"
   fi
   echo "- Updating version number"
-  if grep -q "version" "$config_file"; then
-    sed -i "s/version=.*$/version=\"&version;\"/" "$config_file"
+  if grep -q '^version=' "$config_file"; then
+    sed -i "s/^version=.*$/version=\"&version;\"/" "$config_file"
   else
     echo "version=\"&version;\"" >> "$config_file"
   fi
-  if grep -q "threshold=" $config_file; then
+  if grep -q '^threshold=' "$config_file"; then
     echo "- Updating movingThreshold"
-    sed "s/threshold=/movingThreshold=/" -i "$config_file"
+    sed "s/^threshold=/movingThreshold=/" -i "$config_file"
   fi
-  if grep -q 'freeingThreshold=""' "$config_file"; then
+  # the first freeingThreshold line is the one age_mover reads, so only that one is checked and replaced
+  if [ "$(grep -m1 '^freeingThreshold=' "$config_file" | tr -d '\r')" = 'freeingThreshold=""' ]; then
       echo "- Updating freeingThreshold"
-      thresh=$(grep "movingThreshold=" $config_file | cut -d'=' -f 2 | tr -d '"' | tr -d '\r')
-      sed "s/freeingThreshold=.*$/freeingThreshold=$thresh/" -i "$config_file"
+      thresh=$(grep -m1 '^movingThreshold=' "$config_file" | cut -d'=' -f 2 | tr -d '"' | tr -d '\r')
+      sed "0,/^freeingThreshold=/s/^freeingThreshold=.*$/freeingThreshold=\"$thresh\"/" -i "$config_file"
   fi
-  if ! grep -q 'freeingThreshold=' $config_file; then
+  if ! grep -q '^freeingThreshold=' "$config_file"; then
     echo "- Updating freeingThreshold"
-    grep 'movingThreshold=' "$config_file" | sed 's/movingThreshold/freeingThreshold/' >> "$config_file"
+    grep -m1 '^movingThreshold=' "$config_file" | sed 's/^movingThreshold/freeingThreshold/' >> "$config_file"
+  fi
+  if grep -qE '^(validateFilenames|invalidFileChars)=' "$config_file"; then
+    echo "- Removing the old filename check's settings"
+    sed -i -E '/^(validateFilenames|invalidFileChars)=/d' "$config_file"
   fi
 fi
 
@@ -724,7 +731,6 @@ if version_ge "$UNRAID_VERSION" "7.2.1"; then
 
     TUNING_CRON_FILE="/boot/config/plugins/&name;/mover.tuning.cron"
     DYNAMIX_CRON_FILE="/boot/config/plugins/dynamix/mover.cron"
-    DYNAMIX_CRON_OLD="/boot/config/plugins/dynamix/mover.cron.old"
 
     # Only perform migration if mover.tuning.cron does NOT exist
     # AND old dynamix/mover.cron exists
@@ -741,17 +747,12 @@ if version_ge "$UNRAID_VERSION" "7.2.1"; then
             echo "Setting moverTuneCron to: [$SHARE_MOV_SCHED]"
             echo "moverTuneCron=\"$SHARE_MOV_SCHED\"" >> "$config_file"
 
-            # Create cron file for Mover Tuning, unless its schedule was disabled before 7.2.1
-            if grep -q '^moverDisabled="yes"' "$config_file"; then
-                echo "Mover Tuning schedule is disabled — no Mover Tuning cron file created."
+            # updateCron.php retires mover.cron at the first sync or apply that finds this marker and the schedule written, cleared or disabled
+            if touch /boot/config/plugins/&name;/retire.unraid.schedule; then
+                echo "mover.cron becomes mover.cron.old once mover.tuning.cron is written, or the schedule is cleared or disabled."
             else
-                echo "Creating Mover Tuning cron file: $TUNING_CRON_FILE"
-                printf '# Generated schedule for Mover Tuning move:\n%s /usr/local/emhttp/plugins/&name;/mover start |&amp; logger -t move\n' "$SHARE_MOV_SCHED" > "$TUNING_CRON_FILE"
+                echo "The retirement marker could not be written, so mover.cron stays: rename it to mover.cron.old by hand."
             fi
-
-            # Rename old dynamix cron file
-            echo "Renaming old schedule: mover.cron → mover.cron.old"
-            mv "$DYNAMIX_CRON_FILE" "$DYNAMIX_CRON_OLD"
         else
             echo "shareMoverSchedule is empty — nothing to migrate."
         fi
@@ -811,36 +812,39 @@ cp "$PLUGIN_MOVER" "$MOVER_PATH"
 echo "Fixing permissions for mover"
 chmod +x "$MOVER_PATH"
 
-# Clean leftover run-state files only if age_mover is NOT running.
-#
-# Deliberately NOT `pgrep -f "age_mover"`: -f matches the whole command line, so the
-# plugin manager's own installer (/bin/bash /tmp/inlineN-ca.mover.tuning.sh, and any
-# shell with the path in argv) satisfies it and this aborts its own install. That
-# happened three times in a row on a box with a 15-minute mover trigger, and because
-# the plugin manager stamps the new version BEFORE running this, the result is a
-# silent split state: the UI reports up-to-date while the old code is still on disk,
-# and re-clicking Update does nothing because there is nothing left to offer.
-#
-# The pid file is what age_mover's own `status` uses. kill -0 also clears a stale
-# file left by a killed run, which is the behaviour we want here anyway.
-#
-# And NO exit when a run IS live (upstream's fix, taken at the 2026.09.28 merge). The
-# plugin manager has already stamped the new version by the time this runs, so the
-# 2026.09.10b "exit 1" still produced the split state whenever a mover genuinely was
-# running -- just less often than the pgrep false positive did. The permissions,
-# symlink and cron refresh below must run regardless; only a live run's lock and
-# stop files are left alone. Upstream detects the run with pgrep -f, which is the
-# false positive described above; the pid-file test here is kept from the fork.
-if [[ -s /var/run/mover.pid ]] &amp;&amp; kill -0 "$(cat /var/run/mover.pid 2>/dev/null)" 2>/dev/null; then
-  # no exit here: the permissions, symlink and cron refresh below must run even during a mover run
-  echo "age_mover is running - leaving its lock/stop files in place."
-else
+# 2026.11 merge: upstream run detection taken (pgrep -f on age_mover, share_mover and
+# with_scripts, plus a pid-file check that leaves an Unraid mover pid alone). The
+# 2026.09.10b finding that pgrep -f matched this installer was the ssh-shell trap: the
+# plugin manager runs this as /bin/bash /tmp/inlineN-ca.mover.tuning.sh, which the
+# pattern cannot match (re-probed on the box at this merge: CLEAR with no run live).
+# This block never exits, so a false positive would only skip the cleanup.
+# A run the plugin started: one of these is alive from its before script to its after script
+plugin_run_active() {
+  pgrep -f "age_mover|share_mover|ca\.mover\.tuning/with_scripts" >/dev/null 2>&amp;1
+}
+
+# Removes mover.pid unless its pid is a mover: Unraid's own mover writes this file too
+remove_stale_mover_pid() {
+  local pid
+  pid=$(cat /var/run/mover.pid 2>/dev/null)
+  # a whole argument must name a mover: "mover" alone is also inside every ca.mover.tuning path
+  if grep -qszE '^(.*/)?(age_|share_)?mover(\.old)?$' "/proc/$pid/cmdline"; then
+    return 0
+  fi
+  # a mover that started after the read above has put its own pid in the file
+  if [[ "$(cat /var/run/mover.pid 2>/dev/null)" == "$pid" ]]; then
+    rm -f /var/run/mover.pid
+  fi
+}
+
+# Clean leftover run-state files unless a run of the plugin is in progress
+if ! plugin_run_active; then
   echo "Cleaning leftover lock/stop files..."
-  for file in mover.pid moversoft.stop; do
-    if [[ -e "/var/run/$file" ]]; then
-      rm -f "/var/run/$file"
-    fi
-  done
+  rm -f /var/run/moversoft.stop /var/run/mover.pause /var/run/mover.moving
+  remove_stale_mover_pid
+else
+  # no exit here: the permissions, symlink and cron refresh below must run even during a mover run
+  echo "A Mover Tuning run is in progress - leaving its lock/stop files in place."
 fi
 
 # Renaming mover.cron.disabled to mover.cron if exists (from old cron fix)
@@ -882,7 +886,7 @@ if [[ -f "$config_file" ]] &amp;&amp; ! grep -q '^migratedOverrideNo=' "$config_
   echo 'migratedOverrideNo="yes"' >> "$config_file"
 fi
 
-# The plugin's own cron files follow the saved settings: missing ones are written back (reinstall), stale ones removed
+# Bring the plugin's own cron files in line with the saved settings; an invalid schedule is logged and its file kept
 /usr/bin/php -q /usr/local/emhttp/plugins/&name;/updateCron.php sync
 
 # Refresh cron
@@ -914,29 +918,33 @@ The 'remove' script.
 -->
 <FILE Run="/bin/bash" Method="remove">
 <INLINE>
-# Clean leftover run-state files only if age_mover is NOT running.
-#
-# Deliberately NOT `pgrep -f "age_mover"`: -f matches the whole command line, so the
-# plugin manager's own installer (/bin/bash /tmp/inlineN-ca.mover.tuning.sh, and any
-# shell with the path in argv) satisfies it and this aborts its own install. That
-# happened three times in a row on a box with a 15-minute mover trigger, and because
-# the plugin manager stamps the new version BEFORE running this, the result is a
-# silent split state: the UI reports up-to-date while the old code is still on disk,
-# and re-clicking Update does nothing because there is nothing left to offer.
-#
-# The pid file is what age_mover's own `status` uses. kill -0 also clears a stale
-# file left by a killed run, which is the behaviour we want here anyway.
-if [[ -s /var/run/mover.pid ]] &amp;&amp; kill -0 "$(cat /var/run/mover.pid 2>/dev/null)" 2>/dev/null; then
-  echo "WARNING: age_mover is still running - aborting plugin removal."
+# A run the plugin started: one of these is alive from its before script to its after script
+plugin_run_active() {
+  pgrep -f "age_mover|share_mover|ca\.mover\.tuning/with_scripts" >/dev/null 2>&amp;1
+}
+
+# Removes mover.pid unless its pid is a mover: Unraid's own mover writes this file too
+remove_stale_mover_pid() {
+  local pid
+  pid=$(cat /var/run/mover.pid 2>/dev/null)
+  # a whole argument must name a mover: "mover" alone is also inside every ca.mover.tuning path
+  if grep -qszE '^(.*/)?(age_|share_)?mover(\.old)?$' "/proc/$pid/cmdline"; then
+    return 0
+  fi
+  # a mover that started after the read above has put its own pid in the file
+  if [[ "$(cat /var/run/mover.pid 2>/dev/null)" == "$pid" ]]; then
+    rm -f /var/run/mover.pid
+  fi
+}
+
+# A run of the plugin uses the files removed below; Unraid's own mover does not, so it never blocks removal
+if plugin_run_active; then
+  echo "WARNING: a Mover Tuning run is in progress - aborting plugin removal."
   exit 1
-else
-  echo "Cleaning leftover lock/stop files..."
-  for file in mover.pid moversoft.stop; do
-    if [[ -e "/var/run/$file" ]]; then
-      rm -f "/var/run/$file"
-    fi
-  done
 fi
+echo "Cleaning leftover lock/stop files..."
+rm -f /var/run/moversoft.stop /var/run/mover.pause /var/run/mover.moving
+remove_stale_mover_pid
 
 # Restore the native mover wherever this plugin's wrapper replaced it.
 # Fork: the install script puts the wrapper in place on EVERY Unraid version, so the

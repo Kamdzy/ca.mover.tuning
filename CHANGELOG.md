@@ -1,5 +1,100 @@
 # Changelog
 
+## 2026.11.27
+
+- perf: Faster in-use file checks: file leases replace fuser where the system supports them. (coppit)
+- perf: Logging costs much less, and almost nothing when it is off. (coppit)
+- perf: Large moves run faster, with fewer hardlink lookups and top folder checks. (chodeus, coppit)
+- fix: Apply now changes the mover schedule to the saved settings. (chodeus)
+- fix: File names holding $, <, : and similar characters now move; the filename check is removed. (chodeus)
+- fix: A file name holding < or > no longer breaks notifications before Unraid 7.2. (chodeus)
+- fix: Clean empty ZFS datasets keeps a dataset until everything in it has moved. (chodeus)
+- fix: Clean empty folders keeps the folder of a failed move, and on Yes the share's top folder. (chodeus)
+- fix: Turbo write is now restored when a move is stopped, Move Now included. (chodeus)
+- fix: Move Now no longer reads Unassigned Devices mounts or runs text from a share name. (chodeus)
+- fix: Test mode's folder cleanup and turbo write lines now match what a real run does. (chodeus)
+
+## 2026.11.26b (beta)
+
+- No changes to the plugin since 2026.11.26a: README updates and release workflow fixes only. (masterwishx, chodeus)
+
+## 2026.11.26a (beta)
+
+- perf: Faster in-use file checks: file leases replace fuser where the system supports them. (coppit)
+- perf: Logging costs much less, and almost nothing when it is off. (coppit)
+- perf: Large moves run faster, with fewer hardlink lookups and top folder checks. (chodeus, coppit)
+- fix: Apply now changes the mover schedule to the saved settings. (chodeus)
+- fix: File names holding $, <, : and similar characters now move; the filename check is removed. (chodeus)
+- fix: A file name holding < or > no longer breaks notifications before Unraid 7.2. (chodeus)
+- fix: Clean empty ZFS datasets keeps a dataset until everything in it has moved. (chodeus)
+- fix: Clean empty folders keeps the folder of a failed move, and on Yes the share's top folder. (chodeus)
+- fix: Turbo write is now restored when a move is stopped, Move Now included. (chodeus)
+- fix: Move Now no longer reads Unassigned Devices mounts or runs text from a share name. (chodeus)
+- fix: Test mode's folder cleanup and turbo write lines now match what a real run does. (chodeus)
+
+## 2026.11.13
+
+- fix: The Log files list now shows new logs without a page reload. (chodeus)
+- fix: The Log files icons now follow the theme's text colour. (chodeus)
+- fix: Updating the plugin during a move no longer hides the running mover. (chodeus)
+
+## 2026.11.11a (beta)
+
+- fix: Updating the plugin during a move no longer hides the running mover. (chodeus)
+
+## 2026.11.07b (beta)
+
+- fix: The Log files list now shows new logs without a page reload. (chodeus)
+- fix: The Log files icons now follow the theme's text colour. (chodeus)
+
+## 2026.11.07
+
+- feat: Pause and Resume a run from Main or the Mover Tuning tab. (chodeus)
+- feat: With the move tool, Pause waits for the current file to finish. (chodeus)
+- feat: The next scheduled run or cache watchdog resumes a forgotten pause. (chodeus)
+- feat: View or download any run's log from the Mover Tuning tab. (luuvasara)
+- fix: A paused parity check or rebuild no longer blocks scheduled moves. (chodeus)
+- fix: The parity help for a paused check is now translated. (chodeus)
+- fix: Size left, speed and ETA now update while a file moves. (chodeus)
+- fix: Turbo write is now restored after a Soft Stop. (chodeus)
+- fix: mover softstop and status now work on Unraid before 7.2.1. (chodeus)
+
+## 2026.11.07a (beta)
+
+- feat: Pause and Resume on Main and the Mover Tuning tab while files move. (chodeus)
+- feat: Rsync copies pause at once; the move tool pauses after the current file. (chodeus)
+- feat: The next scheduled run or the cache watchdog resumes a forgotten pause. (chodeus)
+- feat: View or download any run's log from the Mover Tuning tab. (luuvasara)
+- fix: Turbo write is now restored after a Soft Stop. (chodeus)
+- fix: On Unraid before 7.2.1, mover softstop and status now work during a run. (chodeus)
+
+## 2026.11.05b (beta)
+
+- fix: The parity help now says in every language that a paused check or rebuild does not count. (chodeus)
+
+## 2026.11.05a (beta)
+
+- fix: A paused parity check or rebuild no longer blocks scheduled and forced moves. (chodeus)
+- fix: The size left, speed and ETA now update every 5 seconds while a file moves, not only after each file. With the move tool they step every 2 GiB. (chodeus)
+
+## 2026.10.30
+
+- fix: A blank Log parent folder no longer bloats the settings file and floods /var/log. (masterwishx)
+- fix: The settings page now saves an empty Log parent folder as /tmp. (masterwishx)
+- fix: An unusable Log parent folder now falls back to /tmp. (chodeus)
+- fix: Plugin updates now change only the settings they are meant to, and save the freeing threshold in quotes. (chodeus)
+- fix: Moving a single share can no longer turn on test mode for scheduled runs. (chodeus)
+- fix: The debug zip now also includes logs written to /tmp. (chodeus)
+
+## 2026.10.29a (beta)
+
+- fix: A blank Log parent folder no longer bloats the settings file and floods /var/log. (masterwishx)
+- fix: The settings page now saves an empty Log parent folder as /tmp. (masterwishx)
+- fix: An unusable Log parent folder now falls back to /tmp. (chodeus)
+- fix: Plugin updates now change only the settings they are meant to, and save the freeing threshold in quotes. (chodeus)
+- fix: Moving a single share can no longer turn on test mode for scheduled runs. (chodeus)
+- fix: The debug zip now also includes logs written to /tmp. (chodeus)
+
 ## 2026.10.17
 
 - fix: Mover runs no longer cause a kernel call trace on Unraid 7.2.8. (chodeus)
@@ -14,7 +109,7 @@
 
 - fix: Name each step of a run in the progress rows  (masterwishx - Thanks to chodeus for the PRs)
 - fix: Shorten the cache watchdog's tooltip.
-- Use strict comparisons in the PHP scripts.
+- fix: Use strict comparisons in the PHP scripts.
 - fix: update age_mover command descriptions and add new commands in README.
 - fix: update link in README for mover operation documentation.
 - doc: add new screenshot assets for filters, help, options, and settings.
@@ -23,7 +118,7 @@
 
 - fix: Name each step of a run in the progress rows  (masterwishx - Thanks to chodeus for the PRs)
 - fix: Shorten the cache watchdog's tooltip.
-- Use strict comparisons in the PHP scripts.
+- fix: Use strict comparisons in the PHP scripts.
 - fix: update age_mover command descriptions and add new commands in README.
 - fix: update link in README for mover operation documentation.
 - doc: add new screenshot assets for filters, help, options, and settings.

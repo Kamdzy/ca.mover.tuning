@@ -10,9 +10,12 @@ UNRAID_CRON="/boot/config/plugins/dynamix/mover.cron*"
 OVERRIDE_CFGFOLDER="/boot/config/plugins/ca.mover.tuning/shareOverrideConfig"
 PIDFILE="/var/run/mover.pid"
 SOFTSTOPFILE="/var/run/moversoft.stop"
+PAUSEFILE="/var/run/mover.pause"
+MOVINGFILE="/var/run/mover.moving"
 
 # Get parent Logs Folder from config, if blank set to default /tmp
-LOGFOLDER=$(grep "loggingFolder=" "$CONFIG" | cut -d '"' -f 2)
+# First match only: duplicate keys in the cfg must never produce a multi-line path
+LOGFOLDER=$(grep -m1 "^loggingFolder=" "$CONFIG" | cut -d '"' -f 2)
 LOGFOLDER="${LOGFOLDER:-/tmp}/ca.mover.tuning"
 
 # Get the filelistv from config
@@ -155,6 +158,16 @@ mkdir -p $DEBUGROOT/PLUGIN 2>&1
 
 [ -f $CRON ] && cp -f $CRON $DEBUGROOT/PLUGIN/ca.mover.tuning.cron.txt 2>&1
 
+for file in "${CRON%/*}/mover.tuning.cron" "${CRON%/*}/mover.watchdog.cron"; do
+    [ -f "$file" ] && cp -f "$file" "$DEBUGROOT/PLUGIN/${file##*/}.txt" 2>&1
+done
+
+# the mover lines crond runs now, to compare with the cron files and the settings
+{
+    echo "### mover lines in /etc/cron.d/root"
+    grep -F -e ca.mover.tuning -e /usr/local/sbin/mover /etc/cron.d/root || echo "none"
+} >$DEBUGROOT/PLUGIN/crontab.txt 2>&1
+
 for file in $UNRAID_CRON; do
     if [[ -f $file ]]; then
         cp -f "$file" "${DEBUGROOT}/PLUGIN/unraid.${file##*/}.txt" 2>&1
@@ -184,21 +197,29 @@ for config_file in "$OVERRIDE_CFGFOLDER"/*.cfg; do
 done
 
 # Newest logs up to $MAXLOGBYTES; this took only files modified today.
-if [ -d "$LOGFOLDER" ]; then
+# age_mover logs to /tmp when the configured folder cannot be used, so read both; -ef keeps one folder from counting twice
+LOGFOLDERS=()
+[ -d "$LOGFOLDER" ] && LOGFOLDERS+=("$LOGFOLDER")
+[ -d /tmp/ca.mover.tuning ] && [ ! /tmp/ca.mover.tuning -ef "$LOGFOLDER" ] && LOGFOLDERS+=(/tmp/ca.mover.tuning)
+if [ ${#LOGFOLDERS[@]} -gt 0 ]; then
     mkdir -p $DEBUGROOT/PLUGIN/Logs 2>&1
-    find "$LOGFOLDER" -maxdepth 1 -type f -printf '%T@\t%s\t%p\0' 2>/dev/null |
+    find -H "${LOGFOLDERS[@]}" -maxdepth 1 -type f -printf '%T@\t%s\t%p\0' 2>/dev/null |
         sort -zrn |
         gawk -v RS='\0' -v ORS='\0' -v budget="$MAXLOGBYTES" '
             {
                 # index, not fields: a path may contain a tab
                 r = substr($0, index($0, "\t") + 1)
                 size = substr(r, 1, index(r, "\t") - 1)
+                # a file over what is left of the budget is skipped, so smaller ones after it still fit
+                if (total + size > budget) next
                 total += size
-                if (total > budget) exit
                 print substr(r, index(r, "\t") + 1)
             }' |
         while IFS= read -r -d '' file; do
-            cp -f "$file" $DEBUGROOT/PLUGIN/Logs/"$(basename "$file").txt" 2>&1
+            # a name taken by the newer copy from the other folder gets a prefix, keeping the .list.txt ending the anonymizer keys on
+            dest="$DEBUGROOT/PLUGIN/Logs/$(basename "$file").txt"
+            [ -e "$dest" ] && dest="$DEBUGROOT/PLUGIN/Logs/older.$(basename "$file").txt"
+            cp -f "$file" "$dest" 2>&1
         done
 fi
 
@@ -235,6 +256,8 @@ mover_state() {
         echo "absent"
     fi
     [ -e "$SOFTSTOPFILE" ] && echo "### $SOFTSTOPFILE present"
+    [ -e "$PAUSEFILE" ] && echo "### $PAUSEFILE present"
+    [ -e "$MOVINGFILE" ] && echo "### $MOVINGFILE: $(cat "$MOVINGFILE")"
     echo "### mover processes"
     pgrep -af 'age_mover|share_mover|sbin/mover|unraid/move' || echo "none"
     echo "### emhttpd"

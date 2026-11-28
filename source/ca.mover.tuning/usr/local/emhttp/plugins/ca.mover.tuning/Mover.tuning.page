@@ -13,11 +13,13 @@ $plugin = 'ca.mover.tuning';
 $config_file = '/boot/config/plugins/' . $plugin . '/' . $plugin . '.cfg';
 $config_default_file = '/usr/local/emhttp/plugins/' . $plugin . '/default.cfg';
 $cfg = parse_plugin_cfg($plugin);
+require_once '/usr/local/emhttp/plugins/ca.mover.tuning/logFiles.php';
+require_once '/usr/local/emhttp/plugins/ca.mover.tuning/cronSchedule.php';
+$moverLogFiles = array_keys(moverLogFiles($cfg));
 $advancedSettings =  ($cfg['advancedSettings'] != "yes") ? "no" : "yes";
 $advancedFilters =  ($cfg['advancedFilters'] != "yes") ? "no" : "yes";
 $advancedOptions =  ($cfg['advancedOptions'] != "yes") ? "no" : "yes";
 $moverDisabled =  ($cfg['moverDisabled'] != "yes") ? "no" : "yes";
-$validateFilenames = ($cfg['validateFilenames'] != "yes") ? "no" : "yes";
 $ageDisabled = ($cfg['age'] != "yes") ? "disabled" : "";
 $cronDisabled = ($cfg['force'] != "yes") ? "disabled" : "";
 $filelistfDisabled = ($cfg['filelistf'] != "yes") ? "disabled" : "";
@@ -111,13 +113,47 @@ function toggleResync() {
   $('input[name="resynchronizeCache"]').prop('disabled', !off);
 }
 
-function updateCron() {
-  var cron = $("#cronSchedule").val();
-  var tune_cron = $("#tune_cronSchedule").val();
-	var cronEnabled = $("#forceCron").val();
-  var ismoverDisabled = $("#moverDisabled").val();
-  var watchdog = $("#watchdog").val();
-	$.post("/plugins/ca.mover.tuning/updateCron.php",{cronEnabled:cronEnabled,cron:cron,tune_cron:tune_cron,ismoverDisabled:ismoverDisabled,watchdog:watchdog});
+// the View and Download links follow the file picked in the Log files row
+function mtLogLinks() {
+  var file = encodeURIComponent(document.getElementById('moverLogFile').value);
+  document.getElementById('moverLogView').href = '/plugins/ca.mover.tuning/viewLog.php?file=' + file;
+  document.getElementById('moverLogSave').href = '/plugins/ca.mover.tuning/viewLog.php?download=1&file=' + file;
+}
+// Picker text, e.g. "2026-11-07 00:00:01 – Debug log"; the stamp is cut as moverLogStamp in logFiles.php cuts it
+var mtLogKinds = <?=json_encode(['Mover_tuning' => _('Mover log'), 'Debug_Mover_tuning' => _('Debug log'), 'Summary' => _('Summary')])?>;
+function mtLogLabel(name) {
+  var cut = name.lastIndexOf('_'), kind = name.slice(0, cut), stamp = name.slice(cut + 1, cut + 18);
+  return stamp.slice(0, 10) + ' ' + [stamp.slice(11, 13), stamp.slice(13, 15), stamp.slice(15, 17)].join(':') + ' – ' + (mtLogKinds[kind] || kind);
+}
+// a run writes its log when it starts and its summary when it ends, so the tab reads the list again every 10 s
+var mtLogShown = null;
+function mtShowLogs(names) {
+  if (Array.isArray(names) === false || names.join('/') === mtLogShown) return;
+  mtLogShown = names.join('/');
+  var $pick = $('#moverLogFile'), picked = $pick.val();
+  $pick.empty().append(names.map(function(name) { return $('<option>').val(name).attr('title', name).text(mtLogLabel(name)); }));
+  if (names.indexOf(picked) !== -1) $pick.val(picked);
+  $pick.css('display', names.length > 0 ? '' : 'none');
+  $('#moverLogLinks').css('display', names.length > 0 ? 'flex' : 'none');
+  $('#moverLogNone').css('display', names.length > 0 ? 'none' : '');
+  mtLogLinks();
+}
+$(function() {
+  // one request at a time, so an older reply can never land after a newer one; the timeout frees a stalled one
+  var asking = false;
+  function poll() {
+    if (document.hidden === true || asking === true) return;
+    asking = true;
+    $.ajax({url: '/plugins/ca.mover.tuning/logList.php', data: {_: Date.now()}, dataType: 'json', timeout: 9000})
+      .done(mtShowLogs).always(function() { asking = false; });
+  }
+  setInterval(poll, 10000);
+  document.addEventListener('visibilitychange', poll);
+});
+// An emptied Log parent folder is posted as the /tmp default, never as an empty loggingFolder
+function mtDefaultLogFolder(form) {
+  var $f = $(form).find('input[name="loggingFolder"]');
+  if ($f.length && $.trim($f.val()) === '') $f.val('/tmp');
 }
 
 // Unraid 6.10+ prefixes escapeQuotes(this) to this onsubmit once the page is ready; 6.9 never does
@@ -293,17 +329,6 @@ function updateScreenMoverAdvancedOptions(option,slow) {
   }
 }
 
-function updateScreenMoverInvalidCharsToBlock(option,slow) {
-  switch (option) {
-  case 'no':
-    $('#moverInvalidCharsToBlock').hide(slow);
-    break;
-  case 'yes':
-    $('#moverInvalidCharsToBlock').show(slow);
-    break;
-  }
-}
-
 // What the config holds, before the selects below capped it to a range.
 var mtSaved = {
   moving:   <?=(int)($cfg['movingThreshold'] ?? 0)?>,
@@ -391,7 +416,6 @@ $(function() {
   updateScreenMoverAdvancedSettings('<? echo $advancedSettings ?>');
   updateScreenMoverAdvancedFilters('<? echo $advancedFilters ?>');
   updateScreenMoverAdvancedOptions('<? echo $advancedOptions ?>');
-  updateScreenMoverInvalidCharsToBlock('<? echo $validateFilenames ?>');
   mtWatchdogWarning();
 
   toggleTime('ctime');
@@ -534,8 +558,11 @@ if (localStorage.getItem(newYearSeasonKey) === 'yes') {
 </div>
 
 <div class='moverUpdate'></div>
-<form markdown="1" method="POST" action="/update.php" target="progressFrame" onsubmit="mtEscapeQuotes(this);updateCron();">
+<form markdown="1" method="POST" action="/update.php" target="progressFrame" onsubmit="mtDefaultLogFolder(this);mtEscapeQuotes(this);">
 <input type="hidden" name="#file" value="<?=$plugin?>/<?=$plugin?>.cfg">
+<!-- update.php runs this once it has saved the settings, so updateCron.php reads the saved values -->
+<input type="hidden" name="#command" value="/plugins/<?=$plugin?>/updateCron.php">
+<input type="hidden" name="#arg[1]" value="apply">
 
 _(Disable Mover running on a schedule)_:
 : <select name='moverDisabled' size='1' id='moverDisabled' onchange="updateScreenMoverTuningSettings(this.value, 'slow'); mtWatchdogWarning()">
@@ -609,12 +636,15 @@ _(Watchdog trigger level)_:
 
 _(Mover Tuning schedule)_:
 : <input type='text' id='tune_cronSchedule' name='moverTuneCron' size='1' class='tune_mycron' placeholder='0 */4 * * *' value='<?=htmlspecialchars($cfg['moverTuneCron'], ENT_QUOTES | ENT_SUBSTITUTE)?>'>
+<?php if (saved_cron_invalid($cfg['moverTuneCron'] ?? '')): ?><span class="orange-text" style="font-style:italic;"><i class="fa fa-warning"></i> _(Not a valid cron schedule: it is not applied.)_</span><?php endif; ?>
 
 :mover_tune_movertunecron_plug:
 
 > Runs the <strong><code>age_mover</code></strong> schedule from the Mover Tuning plugin using your custom cron entry (includes all plugin filters).
 >
 > Cron Schedule entry example <strong>0 */4 * * *</strong>.&nbsp; To run at <em>every</em><strong> 4 hours</strong>.&nbsp; <a href="https://crontab.guru/" target="_blank" rel="noopener noreferrer"><i class="fa fa-clock-o"></i> What Is Cron</a>
+>
+> The schedule must be a valid cron entry: an invalid one is not applied, and the error is written to the syslog.
 
 :end
 
@@ -641,47 +671,6 @@ function toggleTestModeWarning(val) {
 <p> Caution - Test Mode does not stop original Mover: it still runs on the "Force move of all files on a schedule" schedule, and from the Move Now button if "Move Now button follows plug-in filters" is set to <strong>No</strong>. On Unraid 7.2.1 and later, Unraid's own Mover schedule and Move buttons always run the original Mover.</p>
 :end
 </blockquote>
-
-_(Validate input filenames to prevent attacks)_:
-: <select name='validateFilenames' size='1' onchange="updateScreenMoverInvalidCharsToBlock(this.value, 'slow')">
-<?=mk_option($cfg['validateFilenames'],"yes",_('Yes'))?>
-<?=mk_option($cfg['validateFilenames'],"no",_('No'))?>
-</select>
-<span><i class="fa fa-info i"></i>&nbsp;&nbsp;<strong>_(No)_</strong> <em>- _(disables validation of input filenames)_</em></span>
-
-<blockquote class="inline_help">
-:mover_tune_validate_plug:
-<p> <strong><em>In cybersecurity, filenames can be a critical vector for potential attacks and system vulnerabilities. Unsanitized filenames pose significant risks that can compromise system integrity and security.</em></strong></p>
-<p> Validate input filenames will check every filename before it is processed by the Mover. This ensures that <strong>only valid</strong> filenames are accepted, <strong>reducing the risk</strong> of attacks and vulnerabilities.</p>
-<p> Disable <strong>Only</strong> if you have many files to move and you are <strong>sure</strong> that all filenames are <strong>valid</strong> and do not contain any potential security risks.</p>
-<p> 1. <strong>Check filename length</strong> - If the filename exceeds 255 characters, it will be rejected.</p>
-<p> 2. <strong>Check for invalid characters</strong> - The filename should not contain any characters that are considered invalid for filenames, such as 
-(<strong><em> $ </em></strong>), (<strong><em> / </em></strong>), (<strong><em> < </em></strong>), (<strong><em> > </em></strong>), (<strong><em> : </em></strong>), (<strong><em> " </em></strong>), (<strong><em> | </em></strong>), (<strong><em> ? </em></strong>), (<strong><em> * </em></strong>).</p>
-<p> 3. <strong>Prevent path traversal</strong> - The filename should not contain any characters that can be used to traverse directories, such as (<strong><em> ../ </em></strong>).</p>
-<p> If one of these checks fails, the filename will be rejected.</p>
-:end
-</blockquote>
-
-<div markdown="1" id="moverInvalidCharsToBlock">
-_(Invalid characters to block)_:
-: <input type='text' name='invalidFileChars' size='1' class='myinvalidFileChars' placeholder='$ / < > : " | ? *' value='<?=htmlspecialchars($cfg['invalidFileChars'], ENT_QUOTES | ENT_SUBSTITUTE)?>'>
-
-<blockquote class="inline_help">
-:mover_tune_invalidfilechars_plug:
-<p> The filename characters such as:
-  <strong><em>$</em></strong>
-  <strong><em>/</em></strong>
-  <strong><em><</em></strong>
-  <strong><em>></em></strong>
-  <strong><em>:</em></strong>
-  <strong><em>"</em></strong>
-  <strong><em>|</em></strong>
-  <strong><em>?</em></strong>
-  <strong><em>*</em></strong>.
-</p>
-:end
-</blockquote>
-</div>
 
 _(Log Mover Tuning plugin actions)_:
 : <select name='logging' size='1'>
@@ -732,13 +721,30 @@ _(Notify Mover Tuning plugin actions)_:
 </blockquote>
 
 _(Logs parent folder for Mover Tuning plugin)_:
-: <input type='text' name='loggingFolder' size='1' class='loggingFolder' placeholder='/tmp' value='<?=htmlspecialchars($cfg['loggingFolder'], ENT_QUOTES | ENT_SUBSTITUTE)?>'>
+: <input type='text' name='loggingFolder' size='1' class='loggingFolder' placeholder='/tmp' value='<?=htmlspecialchars(($cfg['loggingFolder'] ?? '') !== '' ? $cfg['loggingFolder'] : '/tmp', ENT_QUOTES | ENT_SUBSTITUTE)?>'>
 
 :mover_tune_loggingfolder_plug:
 
 > Path to a parent Logs folder <strong><em>/tmp</em></strong>. Logs are stored at this parent path, by default at <strong><em>/tmp/ca.mover.tuning</em></strong>.
 
 :end
+
+</div>
+
+_(Log files)_:
+: <span id='moverLogNone' style='display:none'>_(No log files yet)_</span><select id='moverLogFile' aria-label='_(Log files)_' onchange='mtLogLinks()' style='display:none'></select><span id='moverLogLinks' style='display:none;gap:1.5rem'><span><i class='fa fa-file-text-o'></i> <a id='moverLogView' target='_blank' rel='noopener'>_(View)_</a></span><span><i class='fa fa-download'></i> <a id='moverLogSave'>_(Download)_</a></span></span>
+
+:mover_tune_logfiles_plug:
+
+> The newest file is on top: the log of the latest run. <strong>View</strong> opens it in a new browser tab.
+
+:end
+
+<script>
+mtShowLogs(<?=json_encode($moverLogFiles)?>);
+</script>
+
+<div markdown="1" class="moverTuningSettings">
 
 _(Delete Mover Log files over than this days old)_:
 : <select name="logfilesDaysold" size="1" class='logfilesDaysold'>
@@ -808,7 +814,7 @@ _(Let scheduled mover run during a parity check / rebuild)_:
 
 :mover_tune_parity_plug:
 
-> With <strong>No</strong>, a scheduled run that falls during a parity check or disk rebuild is skipped until its next scheduled time. Runs started by hand (<strong>Move now</strong>, the per-share <strong>Move</strong>, the CLI) and the cache watchdog still run.
+> With <strong>No</strong>, a scheduled run that falls during a parity check or disk rebuild is skipped until its next scheduled time. A paused check or rebuild does not count. Runs started by hand (<strong>Move now</strong>, the per-share <strong>Move</strong>, the CLI) and the cache watchdog still run.
 
 :end
 
@@ -850,6 +856,7 @@ _(Force move of all files on a schedule)_:
 
 _(Cron Schedule to force move all of files)_:
 : <input type='text' id='cronSchedule' name='cron' size='1' class='mycron' placeholder='20 4 1 * *' value='<?=htmlspecialchars($cfg['cron'], ENT_QUOTES | ENT_SUBSTITUTE)?>' <?=$cronDisabled?>>
+<?php if (saved_cron_invalid($cfg['cron'] ?? '')): ?><span class="orange-text" style="font-style:italic;"><i class="fa fa-warning"></i> _(Not a valid cron schedule: it is not applied.)_</span><?php endif; ?>
 
 :mover_tune_cron_plug:
 
@@ -868,7 +875,7 @@ _(Allow force mover schedule to run during a parity check/rebuild)_:
 <p>Setting a cron schedule to force a move will run mover on that schedule.</p>
 <p>Example: In Mover Settings you would have a schedule of Hourly. During that schedule the rules above are followed.</p>
 <p>The cron schedule for a force move could be set to <strong>30 03 * * *</strong> which would force all files to be moved at <strong>3:30 AM</strong> every day regardless of the rules</p>
-<p><strong>Allow force mover schedule to run during a parity check/rebuild</strong>: with <strong>No</strong>, a forced move that falls during a parity check or disk rebuild is skipped until its next scheduled time; with <strong>Yes</strong>, it runs anyway.</p>
+<p><strong>Allow force mover schedule to run during a parity check/rebuild</strong>: with <strong>No</strong>, a forced move that falls during a parity check or disk rebuild is skipped until its next scheduled time; with <strong>Yes</strong>, it runs anyway. A paused check or rebuild does not count.</p>
 <p>The schedule must be a valid cron entry: an invalid one is not applied, and the error is written to the syslog.</p>
 :end
 </blockquote>
@@ -1255,6 +1262,7 @@ _(Move files tool)_:
 <p>This will change the tool used for moving files with <strong>plugin filters</strong>, allowing you to select between <strong>Rsync</strong> or <strong>Move</strong> Unraid's built-in file-moving utility.</p>
 <p><strong>Move</strong> - Use Unraid's built-in file-moving tool for moving, but continue to use <strong>Rsync</strong> for syncing files.</p>
 <p><strong>Rsync</strong> - Use Rsync for both moving and syncing files.</p>
+<p><strong>Pause</strong> holds an <strong>Rsync</strong> copy at once; with <strong>Move</strong> it waits until the current file is done.</p>
 :end
 </blockquote>
 
@@ -1293,7 +1301,7 @@ _(Clean empty folders)_:
 <blockquote class="inline_help">
 :mover_tune_cleanfolders_plug:
 <p><strong>Yes</strong> - Removes the parent folder <strong>only of moved</strong> files.</p>
-<p><strong>Top Folder</strong> - Removes the top-level <strong>share folder</strong> of the moved content, including <strong>all empty subfolders</strong> on the primary storage.</p>
+<p><strong>Top Folder</strong> - As <strong>Yes</strong>, and also removes the share's <strong>top-level folder</strong> where the files moved from, once it is empty, unless it is a ZFS dataset (see <strong>Clean empty ZFS datasets</strong>).</p>
 :end
 </blockquote>
 
@@ -1306,7 +1314,7 @@ _(Clean empty ZFS datasets)_:
 
 :mover_tune_cleandatasets_plug:
 
-> This will <strong>unmount</strong> and <strong>destroy</strong> the parent ZFS dataset on share of moved files, <strong>only if not contain</strong> child datasets within. Works only when <strong>Clean empty folders</strong> is set to <strong>Yes</strong> or <strong>Top Folder</strong>.
+> This will <strong>unmount</strong> and <strong>destroy</strong> the share's ZFS dataset on the primary storage after its files move, <strong>only if</strong> it has no child datasets or snapshots and each entry left in it is a folder that the secondary storage also has. The dataset's own ZFS settings, such as compression or quota, are deleted with it. Works only when <strong>Clean empty folders</strong> is set to <strong>Yes</strong> or <strong>Top Folder</strong>.
 
 :end
 
