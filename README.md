@@ -89,6 +89,18 @@ For each file, if the file is not "in use" by any process (as detected by an exc
 If an error occurs while copying a file, the partial file, if present, is deleted and the operation continues on to the next file.
 
 ## Changelog
+- 2026.11.28
+    - new: Merged upstream masterwishx 2026.11.27 (222 commits). **_(masterwishx, chodeus, coppit, luuvasara)_**
+    - new: Pause and Resume a run from Main or the Mover Tuning tab. The next scheduled run or cache watchdog resumes a forgotten pause.
+    - new: View or download any run's log from the Mover Tuning tab.
+    - perf: Files in use are checked with file leases instead of fuser where the filesystem supports them. Small files are still checked 200 at a time, now through the lease helper: one check costs about 20 ms for the whole batch instead of about half a second.
+    - fix: Turbo write is restored when a run is stopped or soft-stopped.
+    - fix: Clean empty ZFS datasets keeps a dataset until everything in it has moved, and Clean empty folders keeps the folder of a failed move.
+    - fix: File names holding $, angle brackets, a colon and similar characters now move: the filename check is removed.
+    - fix: A paused parity check or rebuild no longer blocks scheduled moves.
+    - fix: Apply now changes the mover schedule to the saved settings.
+
+
 - 2026.11.03
     - fix: Small files move about twice as fast on a large run. The mover held the whole list of files to move in memory, which made each of the dozen or so helper processes it starts per file cost over ten times more (about 17 ms instead of 1.5 ms on a run of 440,000 files). The list is now read from a temporary file in the mover's log folder, removed when the moves end.
 
