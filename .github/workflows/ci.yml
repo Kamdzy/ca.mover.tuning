@@ -30,21 +30,24 @@ jobs:
           bash -n source/ca.mover.tuning/usr/local/emhttp/plugins/ca.mover.tuning/age_mover
           bash .github/scripts/test_files_in_use.sh
 
-      # CHANGELOG.md must render to the committed CHANGES block for this branch's channel,
-      # pluginURL must point at this branch, and the manifest md5 must match the served package.
-      - name: Verify changelog, manifest and served package agree
+      # Fork: releases come from pkg_build.sh and .updates.txt, not from CHANGELOG.md and the release PR, so upstream's
+      # plg_release.py check cannot pass here. What an install needs: the manifest names a committed package with its md5.
+      - name: Verify manifest and served package agree
         run: |
-          branch="${GITHUB_BASE_REF:-$GITHUB_REF_NAME}"
-          channel=stable
-          [ "$branch" != beta ] || channel=beta
-          python3 .github/scripts/release/plg_release.py check \
-            --changelog CHANGELOG.md --plg plugins/ca.mover.tuning.plg \
-            --channel "$channel" --branch "$branch" --verify-asset
+          plg=plugins/ca.mover.tuning.plg
+          version=$(sed -n 's/^<!ENTITY version *"\([^"]*\)">.*/\1/p' "$plg")
+          md5=$(sed -n 's/^<!ENTITY md5 *"\([^"]*\)">.*/\1/p' "$plg")
+          echo "$md5  archive/ca.mover.tuning-$version-x86_64-1.txz" | md5sum -c -
+          [ "$(grep -m1 '^###' "$plg")" = "###$version" ]
+          grep -qx "version=\"$version\"" source/ca.mover.tuning/usr/local/emhttp/plugins/ca.mover.tuning/default.cfg
 
+      # Fork: its own pkg_build.sh takes the folder that holds the repository, and writes to archive/
       - name: Test build
         run: |
-          bash source/ca.mover.tuning/pkg_build.sh --version 0000.00.00 --out "$RUNNER_TEMP/dist"
-          test -s "$RUNNER_TEMP/dist/ca.mover.tuning-0000.00.00-x86_64-1.txz"
+          echo '- test build' >.updates.txt
+          PKG_VERSION=9999.01.01 bash source/ca.mover.tuning/pkg_build.sh "$(dirname "$GITHUB_WORKSPACE")"
+          test -s archive/ca.mover.tuning-9999.01.01-x86_64-1.txz
+          xmllint --noout plugins/ca.mover.tuning.plg
 
   # The stable release PR's notes, checked before the merge: the release only warns about copied commit
   # subjects, and empty notes would stop it with the merge already done.
@@ -87,7 +90,10 @@ jobs:
         run: pip install -r .github/scripts/release/tests/requirements.txt
 
       - name: Run tests
-        run: python -m pytest .github/scripts/release/tests -q
+        # Fork: the manifest is not rendered from CHANGELOG.md here
+        run: >-
+          python -m pytest .github/scripts/release/tests -q
+          --deselect .github/scripts/release/tests/test_plg_release.py::test_the_committed_manifest_is_what_the_changelog_renders
 
   age-mover:
     name: age_mover tests
