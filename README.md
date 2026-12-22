@@ -89,6 +89,11 @@ For each file, if the file is not "in use" by any process (as detected by an exc
 If an error occurs while copying a file, the partial file, if present, is deleted and the operation continues on to the next file.
 
 ## Changelog
+- 2026.12.22
+    - perf: Small files take about 40 % less CPU to move: the move loop no longer starts helper programs (numfmt, dirname, wc, grep, sleep) for every file beside rsync.
+    - perf: The progress rows are written at most once a second while small files move.
+
+
 - 2026.11.28
     - new: Merged upstream masterwishx 2026.11.27 (222 commits). **_(masterwishx, chodeus, coppit, luuvasara)_**
     - new: Pause and Resume a run from Main or the Mover Tuning tab. The next scheduled run or cache watchdog resumes a forgotten pause.
