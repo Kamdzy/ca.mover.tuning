@@ -216,4 +216,48 @@ for helper in shipped 'not compiling'; do
     log_lacks 'could not be checked for use'
 done
 
+begin 'sizes read as numfmt --to=iec-i prints them'
+wrong=""
+for n in 0 1 9 10 999 1000 1023 1024 1025 1126 1127 10137 10138 10239 10240 10241 1047552 1047553 1048575 1048576 1048577 \
+    1073741823 1073741824 1099511627775 123456789012345 1125899906842624 $((RANDOM * RANDOM)) $((RANDOM * RANDOM * RANDOM)) $((RANDOM * 1024 + 1)); do
+    [ "$(bytes_to_human "$n")" = "$(numfmt --to=iec-i "$n")B" ] || wrong+=" $n"
+done
+check 'sizes that differ' '' "$wrong"
+
+begin 'small files start no helper program each beside rsync'
+names=()
+for n in {1..20}; do names+=("sh/f$n.txt"); done
+mk cache "${names[@]}"
+for n in "${names[@]}"; do row 'move from primary' f "$n"; done | list
+# a stand-in for each helper notes its name and runs the real one
+for h in numfmt dirname wc grep sleep mv; do
+    printf '#!/bin/bash\necho %s >>%q\nexec %q "$@"\n' "$h" "$T/helpers" "$(PATH=${PATH#"$T/bin:"} command -v "$h")" >"$T/bin/$h"
+    chmod 755 "$T/bin/$h"
+done
+: >"$T/helpers"
+run_moves
+used=$(sort "$T/helpers" | uniq -c | awk '$2 != "mv" {print $2, $1}')
+renames=$(awk '$1 == "mv"' "$T/helpers" | wc -l)
+for h in numfmt dirname wc grep sleep mv; do rm -f "$T/bin/$h"; done
+hash -r
+counter MOVEDFILES 20
+check 'helpers started' '' "$used"
+check 'status writes, at most one a second' yes "$([ "$renames" -le 20 ] && echo yes || echo "no: $renames")"
+
+begin 'the progress rows name a file whose copy lasts, though a write in its first second was left out'
+mk cache sh/a.txt sh/b.txt
+for n in a b; do row 'move from primary' f "sh/$n.txt"; done | list
+# the second copy waits, and notes what the page shows after two seconds
+cat >"$T/bin/rsync" <<EOF
+#!/bin/bash
+case "\$*" in *b.txt*) sleep 2.5; cp "$MOVER_STATUS" "$T/seen" ;; esac
+exec $(PATH=${PATH#"$T/bin:"} command -v rsync) "\$@"
+EOF
+chmod 755 "$T/bin/rsync"
+run_moves
+rm -f "$T/bin/rsync"
+hash -r
+counter MOVEDFILES 2
+check 'the file shown' 'File="/mnt/cache/sh/b.txt"' "$(grep '^File=' "$T/seen")"
+
 finish

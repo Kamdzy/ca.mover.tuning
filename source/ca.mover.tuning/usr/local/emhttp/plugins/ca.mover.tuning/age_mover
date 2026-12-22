@@ -46,6 +46,10 @@ PAUSEFILE="/var/run/mover.pause"
 # while files move: the run's pid, then the seconds pauses have held it
 MOVINGFILE="/var/run/mover.moving"
 HOLD_SINCE=""
+# the second of the last status write, whether moverStatusRow left one out since, and the pipe copyWatch waits on
+STATUS_AT=""
+STATUS_LATE=""
+COPY_TICK=""
 AGEMOVER="/usr/local/emhttp/plugins/ca.mover.tuning/age_mover"
 FILES_IN_USE_HELPER="/usr/local/emhttp/plugins/ca.mover.tuning/files_in_use"
 SOFTSTOP_ACK=false
@@ -346,7 +350,26 @@ timestamped() {
 
 # Function to convert byte size to human-readable format
 bytes_to_human() {
-    printf "%sB" "$(numfmt --to=iec-i "$1")"
+    local human
+    bytesToHumanTo human "$1"
+    printf '%s' "$human"
+}
+
+# bytesToHumanTo VAR BYTES: sets VAR to what numfmt --to=iec-i prints, and a B, in bash alone, as the move loop needs it
+# for every file: rounded up, with one decimal below 10 units
+bytesToHumanTo() {
+    local units=("" Ki Mi Gi Ti Pi Ei) p=0 unit=1 tenths whole
+    if ! [[ "$2" =~ ^(0|[1-9][0-9]{0,17})$ ]]; then
+        printf -v "$1" '%sB' "$(numfmt --to=iec-i "$2")"
+        return
+    fi
+    while [ $(($2 / unit)) -ge 1024 ]; do unit=$((unit * 1024)) p=$((p + 1)); done
+    whole=$((($2 + unit - 1) / unit))
+    # rounding up can reach the next unit
+    [ "$whole" -lt 1024 ] || { unit=$((unit * 1024)) p=$((p + 1)) whole=1; }
+    tenths=$((($2 / unit) * 10 + (($2 % unit) * 10 + unit - 1) / unit))
+    if [ "$p" -gt 0 ] && [ "$tenths" -lt 100 ]; then whole=$((tenths / 10)).$((tenths % 10)); fi
+    printf -v "$1" '%s%sB' "$whole" "${units[p]}"
 }
 
 human_to_bytes() {
@@ -1160,6 +1183,7 @@ unraid_empty_disks() {
 moverStatusWrite() {
     [ "$MOVER_PROGRESS" = no ] && return 0
     local total remain moved elapsed rate=0 eta=0 file action lines=1,2 tmp="${MOVER_STATUS}.$$" MOVING_PID MOVING_HELD
+    STATUS_AT=$EPOCHSECONDS STATUS_LATE=""
     total=$((TOTALPRIMARYSIZE + TOTALSECONDARYSIZE + TOTALUNATTENDEDSIZE))
     # 7.4 shows "Nothing to move" while nothing is measured yet; the plugin's own rows hide those lines too
     [ "$total" -gt 0 ] && lines=1,2,4,5
@@ -1193,6 +1217,13 @@ moverStatusWrite() {
         echo "movertitle4=Overall Progress:"
         echo "movertitle5=Estimated Completion:"
     } >"$tmp" && mv -f "$tmp" "$MOVER_STATUS" || rm -f "$tmp"
+}
+
+# The move loop's status write, at most one a second: on small files each write's mv cost more than the page can show.
+# One left out is written by copyWatch if the copy lasts a second, and else by a later row or the step after the loop. A
+# staged row has no copyWatch with Unraid's move, so it always writes.
+moverStatusRow() {
+    if [ "$STATUS_AT" = "$EPOCHSECONDS" ] && [ "$STAGE_ROW" = 0 ]; then STATUS_LATE=1; else moverStatusWrite; fi
 }
 
 # Names a step without a file in the progress rows, which otherwise keep the last moved file until the run ends
@@ -1339,20 +1370,19 @@ copyHold() {
 # the progress rows for counted file $3 of $2 bytes. Unraid move copies inside shfs, which serves every share, so its
 # copy is never held: the run holds before its next row. move advances in steps of up to 2 GiB; rsync as it reads.
 copyWatch() {
-    local best=0 got s="" n=0
+    local best=0 got n=0
     HELD_PIDS=()
     # a held copy goes on when this watcher ends, also after Unraid's mover stop, which signals only the run itself
     trap '[ ${#HELD_PIDS[@]} -eq 0 ] || kill -CONT "${HELD_PIDS[@]}" 2>/dev/null' EXIT
-    # a stop lets the status write in hand finish, and ends the sleep instead of leaving it behind
-    trap '[ -z "$s" ] || kill "$s" 2>/dev/null; exit 0' TERM
+    # a stop lets the status write in hand finish, and ends the wait
+    trap 'exit 0' TERM
     while :; do
-        sleep 1 &
-        s=$!
-        wait "$s" || return 0
-        s=""
+        # a second's wait without starting a sleep for every file: nothing ever writes to COPY_TICK
+        read -r -t 1 -u "$COPY_TICK"
         kill -0 "$$" 2>/dev/null || return 0
         [ "$1" = rsync ] && copyHold "$best"
         n=$((n + 1))
+        [ -z "$STATUS_LATE" ] || moverStatusWrite "$best"
         if [ -z "$3" ] || [ -n "$HOLD_SINCE" ] || [ $((n % 5)) -ne 0 ]; then
             continue
         fi
@@ -1374,6 +1404,7 @@ copyWatchStart() {
     if [ -z "$file" ] && [ "$1" != rsync ]; then
         return 0
     fi
+    [ -n "$COPY_TICK" ] || exec {COPY_TICK}<> <(:)
     copyWatch "$1" "$FILESIZE" "$file" &
     COPY_WATCH=$!
 }
@@ -1381,7 +1412,7 @@ copyWatchStart() {
 copyWatchStop() {
     [ -n "$COPY_WATCH" ] || return 0
     # one that ended by itself may have handed its PID on, so only a watcher still running gets the signal
-    if jobs -pr | grep -qx "$COPY_WATCH"; then
+    if [[ $'\n'$(jobs -pr)$'\n' == *$'\n'"$COPY_WATCH"$'\n'* ]]; then
         kill "$COPY_WATCH" 2>/dev/null
     fi
     wait "$COPY_WATCH" 2>/dev/null
@@ -3012,7 +3043,13 @@ on_source() { [ -e "$1" ] && [ -z "${TEST_GONE[$1]+x}" ]; }
 # Prints how many of the paths find prints for args $@ a real run would find, as on_source does
 count_left() {
     local - out p n=0 IFS=$'\n'
-    [ "$TESTMODE" = "yes" ] || { find "$@" | wc -l; return; }
+    if [ "$TESTMODE" != "yes" ]; then
+        # one dot a path, in place of its -print
+        [ "${!#}" != -print ] || set -- "${@:1:$#-1}"
+        out=$(find "$@" -printf .)
+        echo "${#out}"
+        return
+    fi
     # one read of find's output, split here: a read loop on a pipe takes a syscall per byte
     out=$(find "$@")
     set -f
@@ -3344,7 +3381,7 @@ processTheMoves() {
     local -a SHARE_DATASETS=()
     local -A DATASET_PROBLEM=()
     local DATASET_PROBLEM_LEVEL=""
-    local top ds notice_lines stopped=""
+    local top ds notice_lines stopped="" human link_note dest_q plural
     # set by filesInUse the first time a file cannot be checked
     local FILE_IN_USE_FAILURE_LOGGED=no
     local -a FILES_IN_USE_CMD=()
@@ -3510,21 +3547,25 @@ processTheMoves() {
             fi
 
             # Proceed with rsync
+            link_note=""
+            [ "$link_group" = 1 ] && link_note='(preserving hardlinks)'
+            qpAll dest_q "$DESTINATION/"
+            dest_q=${dest_q% }
             if [[ "$ACTION" =~ "move" ]]; then
                 # Some verbosity
-                GUI_ACTION="Moving to $DESTINATION/ $([ "$link_group" = 1 ] && echo '(preserving hardlinks)')"
-                mvlogger "Moving $SYNCED_FILES to  $(qp "$DESTINATION/") $([ "$link_group" = 1 ] && echo '(preserving hardlinks)')"
+                GUI_ACTION="Moving to $DESTINATION/ $link_note"
+                mvlogger "Moving $SYNCED_FILES to  $dest_q $link_note"
                 rsync_action="Move"
                 # Finalize RSYNC_CMD
                 RSYNC_CMD+=(--remove-source-files)
             elif [[ "$ACTION" =~ "sync" ]]; then
                 # Some verbosity
-                GUI_ACTION="Synchronizing to $DESTINATION/ $([ "$link_group" = 1 ] && echo '(preserving hardlinks)')"
-                mvlogger "Synchronizing  $SYNCED_FILES to  $(qp "$DESTINATION/") $([ "$link_group" = 1 ] && echo '(preserving hardlinks)')"
+                GUI_ACTION="Synchronizing to $DESTINATION/ $link_note"
+                mvlogger "Synchronizing  $SYNCED_FILES to  $dest_q $link_note"
                 rsync_action="Sync"
             fi
 
-            moverStatusWrite
+            moverStatusRow
 
             if [[ "$FILETYPE" == "f" ]]; then
                 filetype="file"
@@ -3682,7 +3723,7 @@ processTheMoves() {
                 for key in "${SYNCED_FILES_ARR[@]}"; do
                     # Collapse the rsync --relative marker ("/./" -> "/")
                     FILE="${key//\/.\//\/}"
-                    DIR=$(dirname "$FILE")
+                    DIR=${FILE%/*}
                     [ "$DEBUGLEVEL" != 0 ] && mvDebuglogger "Current file: $(qp "$FILE"), Current folder: $(qp "$DIR"), Previous folder: $(qp "$LAST_DIR"), Previous count: $LAST_COUNT" "Clean Folder - Start Loop"
 
                     if [ -e "${DIR}/.placeholder" ]; then
@@ -3704,7 +3745,9 @@ processTheMoves() {
                     mvDebuglogger "Cycle of delete folder, Previous count: $LAST_COUNT, Count of file(s): $count" "Clean Folder - End Loop"
 
                     if [ "$count" = ".placeholder" ] || [ "$count" != 0 ]; then
-                        mvlogger "Not deleting folder containing $count file$([ "$count" != ".placeholder" ] && echo "s"): ${DIR}"
+                        plural=s
+                        [ "$count" != ".placeholder" ] || plural=""
+                        mvlogger "Not deleting folder containing $count file$plural: ${DIR}"
                     else
                         note_emptied_share
                         # the share's top folder is cleanTopFolder's, after the pass and in topFolder mode only
@@ -3811,18 +3854,27 @@ processTheMoves() {
             # a staged move leaves the remaining counters to its sync row as well
             [ "$STAGE_ROW" = 1 ] && { left=0; done_bytes=0; }
             remaining_done "$left" "$done_bytes"
+            if [ "$FILETYPE" != f ]; then
+                human=""
+            elif [[ "$ACTION" =~ "unattended" ]]; then
+                bytesToHumanTo human "$REMAINING_UNATTENDED_SIZE"
+            elif [[ "$SOURCE" =~ $PRIMARYSTORAGENAME ]]; then
+                bytesToHumanTo human "$REMAINING_CACHE_SIZE"
+            else
+                bytesToHumanTo human "$REMAINING_ARRAY_SIZE"
+            fi
             if [[ "$ACTION" =~ "unattended" ]]; then
                 if [[ "$ACTION" =~ "unattended to secondary" ]]; then
                     # Check if there are any files or folders left
                     if [[ "$FILETYPE" = "f" ]]; then
-                        mvlogger "$REMAINING_UNATTENDED_FILES files remaining from unattended to secondary ($(bytes_to_human "$REMAINING_UNATTENDED_SIZE"))"
+                        mvlogger "$REMAINING_UNATTENDED_FILES files remaining from unattended to secondary ($human)"
                     else
                         mvlogger "$REMAINING_UNATTENDED_FOLDERS folders remaining from unattended to secondary"
                     fi
                 elif [[ "$ACTION" =~ "unattended to primary" ]]; then
                     # Check if there are any files or folders left
                     if [[ "$FILETYPE" = "f" ]]; then
-                        mvlogger "$REMAINING_UNATTENDED_FILES files remaining from unattended to primary ($(bytes_to_human "$REMAINING_UNATTENDED_SIZE"))"
+                        mvlogger "$REMAINING_UNATTENDED_FILES files remaining from unattended to primary ($human)"
                     else
                         mvlogger "$REMAINING_UNATTENDED_FOLDERS folders remaining from unattended to primary"
                     fi
@@ -3831,20 +3883,20 @@ processTheMoves() {
                 if [[ "$SOURCE" =~ $PRIMARYSTORAGENAME ]]; then
                     # Check if there are any files or folders left
                     if [[ "$FILETYPE" = "f" ]]; then
-                        mvlogger "$REMAINING_CACHE_FILES files remaining from caches to array ($(bytes_to_human "$REMAINING_CACHE_SIZE"))"
+                        mvlogger "$REMAINING_CACHE_FILES files remaining from caches to array ($human)"
                     else
                         mvlogger "$REMAINING_CACHE_FOLDERS folders remaining from caches to array"
                     fi
                 else
                     # Check if there are any files or folders left
                     if [[ "$FILETYPE" = "f" ]]; then
-                        mvlogger "$REMAINING_ARRAY_FILES files remaining from array to caches ($(bytes_to_human "$REMAINING_ARRAY_SIZE"))"
+                        mvlogger "$REMAINING_ARRAY_FILES files remaining from array to caches ($human)"
                     else
                         mvlogger "$REMAINING_ARRAY_FOLDERS folders remaining from array to caches"
                     fi
                 fi
             fi
-            moverStatusWrite
+            moverStatusRow
         done <"$MOVER_PASSLIST"
     done
     rm -f "$MOVER_PASSLIST"
